@@ -15,6 +15,9 @@ enum MacUpdateInstaller {
     private static let invalid = Failure("更新包的文件结构、签名或版本信息与当前应用不符。")
     private static let signing = Failure("无法沿用本机原签名。请检查 Apple Development 证书和钥匙串中的私钥。")
 
+    private static let publisher = Failure("应用或辅助程序的签名与固定发布证书不符，已停止更新。")
+    private static let publisherSHA256 = "bd10386d236e0158488b0dd8936324e8aa621c0f6d856bcfc72e5374a61e2e15"
+
     /// The caller terminates normally on the main actor only after this returns successfully.
     static func install(archive: URL, appName: String, bundleID: String, build: Int) throws {
         let current = Bundle.main.bundleURL
@@ -36,6 +39,8 @@ enum MacUpdateInstaller {
         let oldBuild = try validateBundle(current, name: appName, id: bundleID)
         guard build > oldBuild else { throw Failure("此版本已安装或有更新的本地版本。") }
         let previous = try signatures(current, name: appName)
+        guard let installed = previous.last, installed.identifier == bundleID else { throw invalid }
+        if installed.isPublisher { try requirePublisher(previous, app: current, name: appName, id: bundleID) }
         var me: SecCode?
         var running: SecStaticCode?
         guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
@@ -53,16 +58,27 @@ enum MacUpdateInstaller {
         try unpack(archive, in: stage, to: candidate)
         guard try validateBundle(candidate, name: appName, id: bundleID) == build else { throw invalid }
         let incoming = try signatures(candidate, name: appName)
-        guard incoming.allSatisfy({ $0.leaf == nil }) else { throw invalid }
-        if let certificate = previous.last?.leaf {
+        try requirePublisher(incoming, app: candidate, name: appName, id: bundleID)
+
+        // Legacy ad hoc builds migrate once. The publisher's private key is never needed here.
+        // Local Apple Development installations retain their existing privacy identity.
+        let ready: [Signature]
+        if let certificate = installed.leaf, !installed.isPublisher {
             try restoreIdentity(certificate, previous: previous, incoming: incoming, in: candidate, name: appName)
+            ready = try signatures(candidate, name: appName)
+        } else {
+            ready = incoming
         }
-        let ready = try signatures(candidate, name: appName)
         for (old, new) in zip(previous, ready) {
-            guard new.leaf == old.leaf, !old.runtime || new.runtime else { throw signing }
-            if let requirement = old.requirement {
-                guard new.identifier == old.identifier,
-                      SecStaticCodeCheckValidity(new.code, [], requirement) == errSecSuccess else { throw signing }
+            guard !old.runtime || new.runtime else { throw invalid }
+            if old.leaf != nil {
+                guard let oldDR = old.requirement, let newDR = new.requirement,
+                      old.leaf == new.leaf, old.identifier == new.identifier,
+                      old.requirementData == new.requirementData,
+                      SecStaticCodeCheckValidity(new.code, [], oldDR) == errSecSuccess,
+                      SecStaticCodeCheckValidity(old.code, [], newDR) == errSecSuccess else {
+                    throw installed.isPublisher ? publisher : signing
+                }
             }
         }
 
@@ -75,6 +91,8 @@ enum MacUpdateInstaller {
         do {
             let committed = try signatures(current, name: appName)
             guard committed.map(\.hash) == ready.map(\.hash),
+                  committed.map(\.leaf) == ready.map(\.leaf),
+                  committed.map(\.requirementData) == ready.map(\.requirementData),
                   try validateBundle(current, name: appName, id: bundleID) == build else { throw invalid }
             try scheduleRelaunch(current, stage: stage, name: appName)
             keepStage = true // The relaunch worker now owns the backup.
@@ -100,7 +118,7 @@ enum MacUpdateInstaller {
             let name = String(parts[9])
             let path = name.hasSuffix("/") ? String(name.dropLast()) : name
             let components = path.split(separator: "/", omittingEmptySubsequences: false)
-            guard components.first.map(String.init) == candidate.lastPathComponent,
+            guard components.count <= 32, components.first.map(String.init) == candidate.lastPathComponent,
                   (mode.first == "d") == name.hasSuffix("/"),
                   path.range(of: "^[A-Za-z0-9_./-]+$", options: .regularExpression) != nil,
                   !components.contains(where: { $0 == "." || $0 == ".." || $0.isEmpty }),
@@ -122,7 +140,9 @@ enum MacUpdateInstaller {
                 try inspectTree(child)
             }
         case .typeRegular:
-            guard (attributes[.referenceCount] as? NSNumber)?.intValue == 1 else { throw invalid }
+            guard (attributes[.referenceCount] as? NSNumber)?.intValue == 1,
+                  let permissions = attributes[.posixPermissions] as? NSNumber,
+                  permissions.intValue & 0o6000 == 0 else { throw invalid }
         default: throw invalid
         }
     }
@@ -133,8 +153,8 @@ enum MacUpdateInstaller {
               plist["CFBundleIdentifier"] as? String == id, plist["CFBundleExecutable"] as? String == name,
               plist["CFBundlePackageType"] as? String == "APPL",
               let version = plist["LSMinimumSystemVersion"] as? String else { throw invalid }
+        guard version.range(of: #"^[0-9]{1,3}(\.[0-9]{1,3}){0,2}$"#, options: .regularExpression) != nil else { throw invalid }
         let parts = version.split(separator: ".").compactMap { Int($0) }
-        guard !parts.isEmpty, parts.count <= 3 else { throw invalid }
         let os = parts + [0, 0]
         guard ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: os[0], minorVersion: os[1], patchVersion: os[2]))
         else { throw Failure("此版本需要 macOS \(version) 或更高版本。") }
@@ -152,6 +172,12 @@ enum MacUpdateInstaller {
         let leaf: Data?
         let runtime: Bool
         let requirement: SecRequirement?
+        let requirementData: Data?
+
+        var isPublisher: Bool {
+            guard let leaf else { return false }
+            return SHA256.hash(data: leaf).map { String(format: "%02x", $0) }.joined() == publisherSHA256
+        }
 
         init(code: SecStaticCode) throws {
             self.code = code
@@ -167,13 +193,37 @@ enum MacUpdateInstaller {
             if options.contains(.adhoc) {
                 leaf = nil
                 requirement = nil
+                requirementData = nil
             } else {
                 var policy: SecRequirement?
+                var bytes: CFData?
                 guard let cert = (info[kSecCodeInfoCertificates as String] as? [SecCertificate])?.first,
-                      SecCodeCopyDesignatedRequirement(code, [], &policy) == errSecSuccess, let policy else { throw signing }
+                      SecCodeCopyDesignatedRequirement(code, [], &policy) == errSecSuccess, let policy,
+                      SecRequirementCopyData(policy, [], &bytes) == errSecSuccess, let bytes,
+                      SecStaticCodeCheckValidity(code, [], policy) == errSecSuccess else { throw publisher }
                 leaf = SecCertificateCopyData(cert) as Data
                 requirement = policy
+                requirementData = bytes as Data
             }
+        }
+    }
+
+    // Only the pinned leaf and its normal per-binary designated requirement are accepted.
+    // SHA-1 here is the certificate reference syntax of a macOS code requirement. The
+    // separate SHA-256 pin above authenticates the complete DER leaf, including on first migration.
+    private static func requirePublisher(_ signatures: [Signature], app: URL, name: String, id: String) throws {
+        let ids = targets(app, name: name).dropLast().map(\.lastPathComponent) + [id]
+        guard signatures.count == ids.count else { throw publisher }
+        for (signature, expectedID) in zip(signatures, ids) {
+            guard signature.isPublisher, let leaf = signature.leaf, signature.identifier == expectedID,
+                  expectedID.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { throw publisher }
+            let fingerprint = Insecure.SHA1.hash(data: leaf).map { String(format: "%02x", $0) }.joined()
+            let expression = #"identifier "\#(expectedID)" and certificate leaf = H"\#(fingerprint)""#
+            var dr: SecRequirement?
+            var data: CFData?
+            guard SecRequirementCreateWithString(expression as CFString, [], &dr) == errSecSuccess, let dr,
+                  SecRequirementCopyData(dr, [], &data) == errSecSuccess, let data,
+                  signature.requirementData == data as Data else { throw publisher }
         }
     }
 
@@ -196,7 +246,7 @@ enum MacUpdateInstaller {
                   SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess else { throw invalid }
             return try Signature(code: code)
         }
-        guard let main = signatures.last, signatures.allSatisfy({ $0.leaf == main.leaf }) else { throw signing }
+        guard let main = signatures.last, signatures.allSatisfy({ $0.leaf == main.leaf }) else { throw publisher }
         return signatures
     }
 

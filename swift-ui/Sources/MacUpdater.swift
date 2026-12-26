@@ -9,8 +9,8 @@ enum MacUpdateFeed {
     static let bundleID = "local.personal.agentquota"
     static let publicKey = "bEYsV4lJYxI9vyWm91Zr4BBTBU8l//3JoumiElcVVWU="
     static let releases = URL(string: "https://github.com/\(project)/releases")!
-    static let archiveName = "\(appName)-macOS-arm64.zip"
-    static let latest = releases.appendingPathComponent("latest/download/macOS-arm64.json")
+    static let archiveName = "\(appName)-macOS-signed-arm64.zip"
+    static let latest = releases.appendingPathComponent("latest/download/macOS-signed-arm64.json")
 
     struct Failure: LocalizedError {
         let message: String
@@ -75,7 +75,9 @@ enum MacUpdateFeed {
     static func fetch() async throws -> Release {
         let (data, response) = try await session.data(from: latest)
         try validate(response)
-        return try decode(data)
+        let result = try decode(data)
+        guard result.build > 2000 else { throw Failure("版本清单不属于固定签名更新通道。") }
+        return result
     }
 
     #if !FEED_TEST
@@ -106,9 +108,9 @@ final class MacUpdater: NSObject {
         started = true
         // Stagger co-installed login items. A failed request never interrupts the user.
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: UInt64.random(in: 25...240) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: (build == 1100 ? 5 : UInt64.random(in: 25...240)) * 1_000_000_000)
             while !Task.isCancelled {
-                let elapsed = Date().timeIntervalSince1970 - defaults.double(forKey: "MacUpdateLastSuccess")
+                let elapsed = Date().timeIntervalSince1970 - defaults.double(forKey: "MacSignedUpdateLastSuccess")
                 if !busy && (elapsed >= 86400 || elapsed < 0) { await run(manual: false) }
                 try? await Task.sleep(nanoseconds: 3600 * 1_000_000_000)
             }
@@ -156,17 +158,17 @@ final class MacUpdater: NSObject {
             if manual { showProgress("正在检查 \(app) 更新…") }
             let candidate = try await MacUpdateFeed.fetch()
             hideProgress()
-            defaults.set(Date().timeIntervalSince1970, forKey: "MacUpdateLastSuccess")
+            defaults.set(Date().timeIntervalSince1970, forKey: "MacSignedUpdateLastSuccess")
             guard candidate.build > build else {
                 if manual { _ = alert("\(app) 已是最新版本", "当前版本 \(version)（\(build)）", ["好"]) }
                 return
             }
-            if !manual && defaults.integer(forKey: "MacUpdateSkippedBuild") >= candidate.build { return }
+            if !manual && defaults.integer(forKey: "MacSignedUpdateSkippedBuild") >= candidate.build { return }
             let size = ByteCountFormatter.string(fromByteCount: Int64(candidate.bytes), countStyle: .file)
             let message = "当前版本 \(version) → \(candidate.version)（\(size)）。\n更新会退出并重新打开 \(app)，请先保存工作并等待正在运行的任务完成。"
             let choice = alert("\(app) 有新版本", message, ["下载并安装", "稍后提醒", "跳过此版本", "查看发布页"])
             if choice == .alertThirdButtonReturn {
-                defaults.set(candidate.build, forKey: "MacUpdateSkippedBuild")
+                defaults.set(candidate.build, forKey: "MacSignedUpdateSkippedBuild")
             } else if choice.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3 {
                 NSWorkspace.shared.open(MacUpdateFeed.releases.appendingPathComponent("tag/mac-\(candidate.build)"))
             }

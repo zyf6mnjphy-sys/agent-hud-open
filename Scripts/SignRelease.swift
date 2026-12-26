@@ -13,7 +13,9 @@ guard CommandLine.arguments.count == 2,
     exit(1)
 }
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-let zip = try Data(contentsOf: root.appendingPathComponent("SwiftHUD-macOS-arm64.zip"), options: .mappedIfSafe)
+guard build == 1100 || build > 2000 else { exit(1) }
+let suffix = build == 1100 ? "macOS-arm64" : "macOS-signed-arm64"
+let zip = try Data(contentsOf: root.appendingPathComponent("SwiftHUD-\(suffix).zip"), options: .mappedIfSafe)
 let sha256 = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
 let fields: [String: Any] = [
     "project": "zyf6mnjphy-sys/agent-hud-open", "bundleID": "local.personal.agentquota", "version": version,
@@ -22,4 +24,4 @@ let fields: [String: Any] = [
 let payload = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys, .withoutEscapingSlashes])
 let signature = try key.signature(for: payload)
 let signed = ["payload": payload.base64EncodedString(), "signature": signature.base64EncodedString()]
-try JSONEncoder().encode(signed).write(to: root.appendingPathComponent("macOS-arm64.json"), options: .atomic)
+try JSONEncoder().encode(signed).write(to: root.appendingPathComponent("\(suffix).json"), options: .atomic)

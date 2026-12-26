@@ -11,6 +11,8 @@ struct UpdateFeedTests {
         if CommandLine.arguments.count == 3 {
             let manifest = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
             let release = try MacUpdateFeed.decode(manifest)
+            let isBridge = URL(fileURLWithPath: CommandLine.arguments[1]).lastPathComponent == "macOS-arm64.json"
+            precondition(isBridge ? release.build == 1100 : release.build > 2000)
             try MacUpdateFeed.verify(URL(fileURLWithPath: CommandLine.arguments[2]), release: release)
             print("Verified \(release.project) \(release.version) \(release.build) \(release.commit)")
             return
@@ -30,7 +32,7 @@ struct UpdateFeedTests {
             let fields = MacUpdateFeed.Release(project: project, bundleID: id, version: "1.1.1",
                 commit: String(repeating: "a", count: 40),
                 sha256: SHA256.hash(data: content).map { String(format: "%02x", $0) }.joined(),
-                build: 1001, bytes: content.count)
+                build: 2001, bytes: content.count)
             var bytes = try JSONEncoder().encode(fields)
             let signature = try key.signature(for: bytes)
             if tamper { bytes[0] ^= 1 }
@@ -39,8 +41,8 @@ struct UpdateFeedTests {
         let id = MacUpdateFeed.bundleID, project = MacUpdateFeed.project
         let valid = try envelope(project: project, id: id)
         let release = try MacUpdateFeed.decode(valid, key: pub)
-        precondition(release.build == 1001 && release.download.absoluteString == "https://github.com/\(project)/releases/download/mac-1001/\(MacUpdateFeed.archiveName)")
-        precondition(MacUpdateFeed.latest.absoluteString == "https://github.com/\(project)/releases/latest/download/macOS-arm64.json")
+        precondition(release.build == 2001 && release.download.absoluteString == "https://github.com/\(project)/releases/download/mac-2001/\(MacUpdateFeed.archiveName)")
+        precondition(MacUpdateFeed.latest.absoluteString == "https://github.com/\(project)/releases/latest/download/macOS-signed-arm64.json")
         try MacUpdateFeed.verify(file, release: release)
         reject { try MacUpdateFeed.decode(valid) }
         reject { try MacUpdateFeed.decode(envelope(project: "other", id: id), key: pub) }
