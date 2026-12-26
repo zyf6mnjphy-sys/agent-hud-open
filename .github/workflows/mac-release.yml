@@ -1,0 +1,83 @@
+name: macOS release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'zyf6mnjphy-sys/agent-hud-open'
+    runs-on: xcode-27
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      APP: 'SwiftHUD'
+      BUNDLE_ID: 'local.personal.agentquota'
+      SCRIPTS: 'Scripts'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test release verification
+        run: |
+          swiftc -swift-version 5 -parse-as-library -D FEED_TEST \
+            "swift-ui/Sources/MacUpdater.swift" "$SCRIPTS/UpdateFeedTests.swift" -o "$RUNNER_TEMP/feed-tests"
+          "$RUNNER_TEMP/feed-tests"
+      - name: Build Apple Silicon app
+        run: |
+          set -euo pipefail
+          echo "BUILD=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "VERSION=2.1.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          bash "$SCRIPTS/build-release-macos.sh" "$RUNNER_TEMP/$APP.app"
+      - name: Package verified bundle
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          info="$APP.app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$info")" = "$BUNDLE_ID"
+          test "$(plutil -extract CFBundleExecutable raw "$info")" = "$APP"
+          plutil -replace CFBundleShortVersionString -string "$VERSION" "$info"
+          plutil -replace CFBundleVersion -string "$BUILD" "$info"
+          plutil -insert MacUpdateBuild -integer "$BUILD" "$info"
+          plutil -insert MacUpdateCommit -string "$GITHUB_SHA" "$info"
+          codesign --force --sign - --timestamp=none "$APP.app"
+          codesign --verify --deep --strict "$APP.app"
+          ditto -c -k --norsrc --keepParent "$APP.app" "$APP-macOS-arm64.zip"
+          ditto -x -k "$APP-macOS-arm64.zip" "$RUNNER_TEMP/check"
+          codesign --verify --deep --strict "check/$APP.app"
+          shasum -a 256 "$APP-macOS-arm64.zip" > SHA256SUMS
+      - name: Sign manifest
+        env:
+          MACOS_UPDATE_KEY: ${{ secrets.MACOS_UPDATE_KEY }}
+        run: |
+          swift "$SCRIPTS/SignRelease.swift" "$RUNNER_TEMP"
+          "$RUNNER_TEMP/feed-tests" "$RUNNER_TEMP/macOS-arm64.json" "$RUNNER_TEMP/$APP-macOS-arm64.zip"
+      - name: Publish only the current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "A newer commit is on main. Skipping this publish."
+            exit 0
+          fi
+          cd "$RUNNER_TEMP"
+          tag="mac-$BUILD"
+          if gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null | grep -qx false; then
+            echo "This build was already published."
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --latest \
+            --title "$APP $VERSION · macOS Apple Silicon" \
+            --notes "适用于 Apple Silicon。安装包使用临时代码签名，未经 Apple 公证。已安装的版本可在应用内检查更新，自动验证发布签名和文件摘要。源码见 https://github.com/$GH_REPO/commit/$GITHUB_SHA" \
+            "$APP-macOS-arm64.zip" macOS-arm64.json SHA256SUMS

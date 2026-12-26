@@ -1,0 +1,20 @@
+{
+  "productName": "Agent HUD Personal",
+  "mainBinaryName": "Agent HUD Personal",
+  "identifier": "local.personal.agentquota",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Agent HUD Personal — Settings",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "width": 960,
+        "height": 720,
+        "minWidth": 880,
+        "minHeight": 560,
+        "center": true
+      }
+    ]
+  }
+}

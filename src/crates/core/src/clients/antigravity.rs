@@ -1,0 +1,305 @@
+//! Antigravity SQLite session & usage reader.
+use crate::{staging, Usage};
+use agent_hud_agents::antigravity::proto as antigravity_proto;
+use agent_hud_agents::transcript::records::{Page, Record};
+use agent_hud_agents::transcript::sql_tables;
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use std::{collections::HashMap, path::Path};
+
+mod annotations;
+mod marks;
+mod metadata;
+
+use annotations::annotation;
+use marks::Marks;
+use metadata::trajectory_metadata;
+
+const PAGE: i64 = 500;
+const PAGE_BYTES: usize = antigravity_proto::MAX_METADATA_BYTES;
+
+pub(crate) struct CallIdentity {
+    pub(crate) row: i64,
+    pub(crate) step: Option<i64>,
+}
+
+fn unique_step(
+    db: &Connection,
+    path: &str,
+    generation: &str,
+    t: &antigravity_proto::Turn,
+) -> rusqlite::Result<Option<(i64, Option<i64>)>> {
+    let message = t.usage.as_ref().and_then(|u| u.message.as_deref());
+    let (key, value) = if let Some(m) = message {
+        ("message", m)
+    } else if let Some(e) = t.execution.as_deref() {
+        ("execution", e)
+    } else {
+        return Ok(None);
+    };
+    staging::proto_unique_step(
+        db,
+        path,
+        generation,
+        key,
+        value,
+        message.is_some(),
+        t.execution.as_deref(),
+    )
+}
+
+pub(crate) fn read(
+    client: &Connection,
+    ledger: &Connection,
+    path: &Path,
+    generation: &str,
+    cursor: &Value,
+) -> rusqlite::Result<(Page, HashMap<String, CallIdentity>)> {
+    let path_text = path.to_string_lossy();
+    let stage = cursor["stage"].as_i64().unwrap_or(0);
+    let after = cursor["after"].as_i64().unwrap_or(i64::MIN);
+    let mut marks = Marks::of(cursor);
+    if cursor.is_null() {
+        staging::clear_stale_proto_identity(ledger, &path_text, generation)?;
+    }
+    if stage == 1 && !sql_tables(client)?.contains("steps") {
+        return Ok((
+            Page {
+                records: vec![],
+                cursor: Some(marks.cursor(2, marks.turns_from)),
+                watermark: None,
+            },
+            HashMap::new(),
+        ));
+    }
+    let sql = if stage == 1 {
+        "SELECT rowid,CASE WHEN length(metadata)<=?3 THEN metadata END
+         FROM steps NOT INDEXED WHERE rowid>?1 ORDER BY rowid LIMIT ?2"
+    } else {
+        "SELECT idx,CASE WHEN length(data)<=?3 THEN data END
+         FROM gen_metadata NOT INDEXED WHERE idx>?1 ORDER BY idx LIMIT ?2"
+    };
+    let mut stmt = client.prepare(sql)?;
+    let mut rows = stmt.query(params![after, PAGE, antigravity_proto::MAX_METADATA_BYTES as i64])?;
+    let mut seen = 0;
+    let mut bytes_read = 0;
+    let mut last = after;
+    let mut records = vec![];
+    let mut identities = HashMap::new();
+    let raw = path.file_stem().unwrap_or_default().to_string_lossy();
+    let session = format!("antigravity:{raw}");
+    let (mut caption, archived) = annotation(path);
+    let meta = if stage == 2 {
+        trajectory_metadata(client)
+    } else {
+        Default::default()
+    };
+    if caption.is_none() && meta.parent_id.is_some() {
+        caption = meta.role.clone().or_else(|| {
+            meta.agent_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("Subagent · {n}"))
+        });
+    }
+    let parent = meta
+        .parent_id
+        .as_deref()
+        .map(|p| format!("antigravity:{p}"));
+    let fallback = {
+        format!(
+            "{} · {}",
+            if path
+                .components()
+                .any(|c| c.as_os_str() == "antigravity-cli")
+            {
+                "Antigravity CLI"
+            } else if path
+                .components()
+                .any(|c| c.as_os_str() == "antigravity-ide")
+            {
+                "Antigravity IDE"
+            } else {
+                "Antigravity"
+            },
+            raw.chars().take(8).collect::<String>()
+        )
+    };
+    while seen < PAGE && bytes_read < PAGE_BYTES {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        seen += 1;
+        last = row.get(0)?;
+        if stage == 1 {
+            marks.steps_last = marks.steps_last.max(last);
+        } else {
+            marks.turns_last = marks.turns_last.max(last);
+        }
+        let blob = row.get_ref(1)?;
+        let rusqlite::types::ValueRef::Blob(blob) = blob else {
+            continue;
+        };
+        bytes_read += blob.len();
+        if stage == 1 {
+            if let Some(s) = antigravity_proto::step(blob) {
+                staging::upsert_proto_identity(
+                    ledger,
+                    &path_text,
+                    generation,
+                    1,
+                    last,
+                    s.message.as_deref(),
+                    s.execution.as_deref(),
+                    s.at,
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+            continue;
+        }
+        let Some(turn) = antigravity_proto::turn(blob) else {
+            continue;
+        };
+        if stage == 0 {
+            staging::upsert_proto_identity(
+                ledger,
+                &path_text,
+                generation,
+                0,
+                last,
+                turn.usage.as_ref().and_then(|u| u.message.as_deref()),
+                turn.execution.as_deref(),
+                turn.at,
+                turn.label.as_deref(),
+                turn.model.as_deref(),
+                turn.usage.as_ref().and_then(|u| u.response_id.as_deref()),
+            )?;
+            continue;
+        }
+        let Some(u) = turn.usage.as_ref() else {
+            continue;
+        };
+        if u.input == 0
+            && u.output == 0
+            && u.read == 0
+            && u.write == 0
+            && u.thinking == 0
+            && u.response == 0
+        {
+            continue;
+        }
+        let step = unique_step(ledger, &path_text, generation, &turn)?;
+        let Some(at) = turn.at.or(step.and_then(|(_, at)| at)) else {
+            continue;
+        };
+        if let Some(response) = u.response_id.as_deref() {
+            let first =
+                staging::proto_first_response_idx(ledger, &path_text, generation, response)?;
+            if first.is_some_and(|first| first < last) {
+                continue;
+            }
+        }
+        let mapped = if let Some(label) = turn.label.as_deref() {
+            staging::proto_unique_label_model(ledger, &path_text, generation, label)?
+        } else {
+            None
+        };
+        let model = turn
+            .model
+            .clone()
+            .or(mapped)
+            .or(turn.label.clone())
+            .or(u
+                .model
+                .or(turn.requested)
+                .filter(|m| *m > 0)
+                .map(|m| format!("Antigravity model {m}")))
+            .unwrap_or_else(|| "Unknown".into());
+        let key = format!(
+            "{session}:{}",
+            u.response_id
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("row-{last}"))
+        );
+        identities.insert(
+            key.clone(),
+            CallIdentity {
+                row: last,
+                step: step.map(|(idx, _)| idx),
+            },
+        );
+        records.push(Record {
+            id: session.clone(),
+            title: caption.clone(),
+            title_fallback: Some(fallback.clone()),
+            cwd: meta.cwd.clone(),
+            model,
+            key,
+            at,
+            usage: Usage {
+                input: u.input,
+                output: u.output.saturating_sub(u.thinking),
+                read: u.read,
+                write: u.write,
+                reasoning: u.thinking.min(u.output),
+            },
+            parent: parent.clone(),
+            archived: Some(archived),
+            updated: None,
+            duration_ms: turn.duration_ms,
+        });
+    }
+    let page_full = seen == PAGE || bytes_read >= PAGE_BYTES;
+    if stage == 2
+        && !page_full
+        && after == i64::MIN
+        && records.is_empty()
+        && (caption.is_some() || meta.cwd.is_some() || parent.is_some() || archived)
+    {
+        if let Some(at) = meta.created_at {
+            records.push(Record {
+                id: session.clone(),
+                title: caption,
+                title_fallback: Some(fallback),
+                cwd: meta.cwd,
+                model: "Unknown".into(),
+                key: format!("{session}:meta"),
+                at,
+                usage: Usage::default(),
+                parent,
+                archived: Some(archived),
+                updated: None,
+                duration_ms: None,
+            });
+        }
+    }
+    let cursor = if page_full {
+        Some(marks.cursor(stage, last))
+    } else if stage == 0 {
+        Some(marks.cursor(1, marks.steps_from))
+    } else if stage == 1 {
+        Some(marks.cursor(2, marks.turns_from))
+    } else {
+        None
+    };
+    let watermark = cursor.is_none().then(|| marks.watermark());
+    Ok((
+        Page {
+            records,
+            cursor,
+            watermark,
+        },
+        identities,
+    ))
+}
+
+#[cfg(test)]
+fn title(path: &Path) -> Option<String> {
+    annotation(path).0
+}
+
+#[cfg(test)]
+mod tests;
