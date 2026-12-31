@@ -45,6 +45,42 @@ internal static class WindowsUpdate
         }
         return best;
     }
+    internal static async Task<Release[]> Discover(HttpClient client)
+    {
+        using(var response=await client.GetAsync("https://api.github.com/repos/"+Repo+"/releases?per_page=100"))
+        {
+            if((int)response.StatusCode!=403 && (int)response.StatusCode!=429)
+            {
+                response.EnsureSuccessStatusCode();
+                var json=await response.Content.ReadAsStringAsync();
+                return new JavaScriptSerializer {MaxJsonLength=16000000}.Deserialize<Release[]>(json);
+            }
+        }
+        return await PublicPage(client);
+    }
+    internal static async Task<Release[]> PublicPage(HttpClient client)
+    {
+        string root="https://github.com/"+Repo+"/releases/";
+        string page=await client.GetStringAsync(root.TrimEnd('/')+"?q=windows-");
+        var ids=System.Text.RegularExpressions.Regex.Matches(page,
+            "href=\"/"+System.Text.RegularExpressions.Regex.Escape(Repo)+"/releases/tag/windows-([0-9]{1,18})\"")
+            .Cast<System.Text.RegularExpressions.Match>().Select(m=>long.Parse(m.Groups[1].Value));
+        if(!ids.Any()) throw new InvalidDataException("未找到公开的 Windows 发布记录，请稍后重试。");
+        string tag="windows-"+ids.Max();
+        string name=App+"-windows-x64.zip";
+        string html=await client.GetStringAsync(root+"expanded_assets/"+tag);
+        var match=System.Text.RegularExpressions.Regex.Match(html,
+            "aria-label=\"Copy to clipboard digest for "+System.Text.RegularExpressions.Regex.Escape(name)+"\"[^>]+value=\"(sha256:[a-f0-9]{64})\"");
+        if(!match.Success) throw new InvalidDataException("无法核对公开发布页中的 SHA-256。");
+        var asset=new Asset { name=name, digest=match.Groups[1].Value, browser_download_url=root+"download/"+tag+"/"+name };
+        using(var request=new HttpRequestMessage(HttpMethod.Head,asset.browser_download_url))
+        using(var response=await client.SendAsync(request))
+        {
+            response.EnsureSuccessStatusCode();
+            asset.size=response.Content.Headers.ContentLength??0;
+        }
+        return new[]{new Release {tag_name=tag,assets=new[]{asset}}};
+    }
     internal static async void Check(bool manual)
     {
         if(busy) return;
@@ -55,9 +91,9 @@ internal static class WindowsUpdate
             using(var client=new HttpClient { Timeout=TimeSpan.FromMinutes(3) })
             {
                 client.DefaultRequestHeaders.UserAgent.ParseAdd(App+"/Windows");
-                var json=await client.GetStringAsync("https://api.github.com/repos/"+Repo+"/releases?per_page=100");
+                var releases=await Discover(client);
                 Asset asset;
-                long latest=Select(new JavaScriptSerializer {MaxJsonLength=16000000}.Deserialize<Release[]>(json),out asset);
+                long latest=Select(releases,out asset);
                 Directory.CreateDirectory(Path.GetDirectoryName(Stamp));
                 File.WriteAllText(Stamp,latest.ToString());
                 if(latest<=Current)
