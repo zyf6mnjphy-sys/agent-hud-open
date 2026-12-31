@@ -8,7 +8,7 @@ $out = Join-Path $PSScriptRoot 'build'
 [IO.Directory]::CreateDirectory($out) | Out-Null
 $exe = Join-Path $out "$name.exe"
 $files = (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' -File).FullName
-$refs = @('System.Windows.Forms','System.Drawing','System.Web.Extensions','System.Security','System.Net.Http','System.Management')
+$refs = @('System.Windows.Forms','System.Drawing','System.Web.Extensions','System.Security','System.Net.Http','System.Management','System.IO.Compression')
 $options = @($refs | ForEach-Object { "/r:$_.dll" })
 
 $root = Split-Path -Parent $PSScriptRoot

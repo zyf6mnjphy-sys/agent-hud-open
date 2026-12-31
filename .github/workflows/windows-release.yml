@@ -1,0 +1,41 @@
+name: Windows x64 release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-x64
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'zyf6mnjphy-sys/agent-hud-open' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test
+        shell: powershell
+        run: .\windows\package.ps1 -BuildId $env:GITHUB_RUN_ID
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: windows/build/SwiftHUD-windows-x64.zip
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Publish without changing macOS latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "windows-$GITHUB_RUN_ID" SwiftHUD-windows-x64.zip --target "$GITHUB_SHA" --latest=false --title "SwiftHUD Windows x64 · $GITHUB_RUN_ID" --notes "Windows 10/11 x64. Extract the ZIP and run Install.cmd. Ctrl+Shift+U checks for updates."

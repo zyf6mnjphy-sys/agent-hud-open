@@ -214,6 +214,7 @@ internal sealed class TrayPopup : Form
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keys)
     {
+        if (keys == (Keys.Control | Keys.Shift | Keys.U)) { Dismiss(); WindowsUpdate.Check(true); return true; }
         if (keys == Keys.Escape) { Dismiss(); return true; }
         if (page == null || page.Targets.Count == 0) return base.ProcessCmdKey(ref msg,keys);
         int count = page.Targets.Count;
